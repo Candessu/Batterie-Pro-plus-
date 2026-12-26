@@ -1,0 +1,1571 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Creer le projet Batterie Pro
+        run: |
+          mkdir -p app app/src/main app/src/main/java/com/syritis/batterie app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "BatteriePro"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.syritis.batterie"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.syritis.batterie"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 8
+                  versionName = "1.7"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+              signingConfigs {
+                  create("fixed") {
+                      storeFile = file("keystore.p12")
+                      storePassword = "batterie2026"
+                      keyAlias = "batterie"
+                      keyPassword = "batterie2026"
+                      storeType = "pkcs12"
+                  }
+              }
+              buildTypes {
+                  getByName("debug") {
+                      signingConfig = signingConfigs.getByName("fixed")
+                  }
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"/>
+              <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
+              <uses-permission android:name="android.permission.WAKE_LOCK"/>
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <application android:label="Batterie Pro" android:allowBackup="true"
+              android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".SettingsActivity" android:exported="false"/>
+                  <activity android:name=".StatsActivity" android:exported="false"/>
+                  <activity android:name=".AlarmActivity" android:exported="false"
+                      android:launchMode="singleInstance" android:excludeFromRecents="true"
+                      android:showWhenLocked="true" android:turnScreenOn="true"/>
+                  <service android:name=".BatteryService" android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="battery_monitoring"/>
+                  </service>
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/syritis/batterie/AlarmActivity.kt <<'EOF'
+          package com.syritis.batterie
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.graphics.Typeface
+          import android.os.BatteryManager
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class AlarmActivity : Activity() {
+              private val h = Handler(Looper.getMainLooper())
+              private lateinit var msg: TextView
+              private var kind = "hi"
+
+              private val loop = object : Runnable {
+                  override fun run() {
+                      if (!Cfg.b(this@AlarmActivity, "ringing", false)) {
+                          finish()
+                          return
+                      }
+                      refresh()
+                      h.postDelayed(this, 1000)
+                  }
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.addFlags(
+                      WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                          WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                          WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                          WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                  )
+                  kind = intent.getStringExtra("kind") ?: Cfg.s(this, "ringKind") ?: "hi"
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.gravity = Gravity.CENTER
+                  root.setBackgroundColor(0xFF0B1220.toInt())
+                  root.setPadding(dp(24), dp(24), dp(24), dp(24))
+                  val bell = TextView(this)
+                  bell.text = "🔔"
+                  bell.textSize = 96f
+                  bell.gravity = Gravity.CENTER
+                  root.addView(bell)
+                  msg = TextView(this)
+                  msg.textSize = 26f
+                  msg.gravity = Gravity.CENTER
+                  msg.typeface = Typeface.DEFAULT_BOLD
+                  msg.setTextColor(0xFFFFFFFF.toInt())
+                  msg.setPadding(0, dp(16), 0, dp(40))
+                  root.addView(msg)
+                  val stop = Button(this)
+                  stop.text = "ARRÊTER L'ALARME"
+                  stop.textSize = 20f
+                  stop.setTextColor(0xFFFFFFFF.toInt())
+                  stop.setBackgroundColor(0xFFDC2626.toInt())
+                  stop.setOnClickListener {
+                      try { startService(Intent(this, BatteryService::class.java).setAction("STOP")) } catch (e: Exception) {}
+                      finish()
+                  }
+                  root.addView(stop, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(72)))
+                  setContentView(root)
+                  refresh()
+              }
+
+              private fun refresh() {
+                  val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return
+                  val pct = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                  msg.text = if (kind == "hi") "Batterie chargée à $pct %\nDébranchez le chargeur" else "Batterie faible : $pct %\nBranchez le chargeur"
+              }
+
+              override fun onResume() { super.onResume(); h.post(loop) }
+              override fun onPause() { super.onPause(); h.removeCallbacks(loop) }
+          }
+          EOF
+          cat > app/src/main/java/com/syritis/batterie/BatteryService.kt <<'EOF'
+          package com.syritis.batterie
+
+          import android.app.*
+          import android.content.*
+          import android.content.pm.ServiceInfo
+          import android.media.AudioAttributes
+          import android.media.AudioManager
+          import android.media.MediaPlayer
+          import android.media.RingtoneManager
+          import android.net.Uri
+          import android.os.*
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  try { c.startForegroundService(Intent(c, BatteryService::class.java)) } catch (e: Exception) {}
+              }
+          }
+
+          class BatteryService : Service() {
+              companion object {
+                  fun dayKey(): String = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+                  fun readMa(bm: BatteryManager): Float? {
+                      val r = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+                      if (r == Int.MIN_VALUE || r == 0) return null
+                      val f = Math.abs(r.toFloat())
+                      return if (f > 20000f) f / 1000f else f
+                  }
+              }
+
+              private lateinit var p: SharedPreferences
+              private lateinit var nm: NotificationManager
+              private val h = Handler(Looper.getMainLooper())
+              private var screenOn = true
+              private var lastT = 0L
+              private var lastPct = -1f
+              private var lastChg = false
+              private var hotOn = false
+              private var warnTxt = ""
+              private var txt = "Mesure en cours..."
+              private var mp: MediaPlayer? = null
+              private var vib: Vibrator? = null
+              private var oldVol = -1
+              private var ringing = false
+              private var ringKind = ""
+              private var ringTest = false
+
+              private val loop = object : Runnable {
+                  override fun run() {
+                      acc()
+                      refreshNotif()
+                      h.postDelayed(this, 15000)
+                  }
+              }
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, f: Int, s: Int): Int {
+                  when (i?.action) {
+                      "STOP" -> stopAlarm()
+                      "TEST_HI" -> startAlarm("hi", true)
+                      "TEST_LO" -> startAlarm("lo", true)
+                  }
+                  return START_STICKY
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  p = getSharedPreferences("bat", MODE_PRIVATE)
+                  if (!p.contains("cycStart")) p.edit().putLong("cycStart", System.currentTimeMillis()).apply()
+                  nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+                  nm.createNotificationChannel(NotificationChannel("bat", "Suivi batterie", NotificationManager.IMPORTANCE_LOW))
+                  nm.createNotificationChannel(NotificationChannel("batw", "Avertissements batterie", NotificationManager.IMPORTANCE_HIGH))
+                  val ch = NotificationChannel("alarm", "Alarme batterie", NotificationManager.IMPORTANCE_HIGH)
+                  ch.setSound(null, null)
+                  ch.enableVibration(false)
+                  nm.createNotificationChannel(ch)
+                  val n = notif()
+                  if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  else startForeground(1, n)
+                  Cfg.p(this).edit().putBoolean("ringing", false).apply()
+                  screenOn = (getSystemService(POWER_SERVICE) as PowerManager).isInteractive
+                  lastT = System.currentTimeMillis()
+                  if (screenOn) p.edit().putLong("sessStart", lastT).apply()
+                  registerReceiver(object : BroadcastReceiver() {
+                      override fun onReceive(c: Context, i: Intent) { battery(i) }
+                  }, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let { battery(it) }
+                  registerReceiver(object : BroadcastReceiver() {
+                      override fun onReceive(c: Context, i: Intent) {
+                          acc()
+                          screenOn = i.action == Intent.ACTION_SCREEN_ON
+                          if (screenOn) {
+                              val d = "cur"
+                              p.edit().putInt("d_${d}_wk", p.getInt("d_${d}_wk", 0) + 1)
+                                  .putLong("sessStart", System.currentTimeMillis()).apply()
+                          }
+                          refreshNotif()
+                      }
+                  }, IntentFilter().apply {
+                      addAction(Intent.ACTION_SCREEN_ON)
+                      addAction(Intent.ACTION_SCREEN_OFF)
+                  })
+                  h.postDelayed(loop, 15000)
+              }
+
+              override fun onDestroy() {
+                  h.removeCallbacksAndMessages(null)
+                  stopAlarm()
+                  super.onDestroy()
+              }
+
+              private fun acc() {
+                  Sess.tick(this, screenOn)
+                  val now = System.currentTimeMillis()
+                  val dt = now - lastT
+                  lastT = now
+                  if (dt <= 0 || dt > 3600000L) return
+                  val d = "cur"
+                  val k = if (screenOn) "on" else "off"
+                  val e = p.edit()
+                  e.putLong("d_${d}_$k", p.getLong("d_${d}_$k", 0L) + dt)
+                  if (!lastChg) e.putLong("d_${d}_${k}Dis", p.getLong("d_${d}_${k}Dis", 0L) + dt)
+                  e.apply()
+              }
+
+              private fun battery(i: Intent) {
+                  acc()
+                  val pct = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) * 100f / i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                  val st = i.getIntExtra(BatteryManager.EXTRA_STATUS, 1)
+                  val chg = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL
+                  val temp = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f
+                  val d = "cur"
+                  val e = p.edit()
+                  if (lastPct >= 0f && pct != lastPct) {
+                      if (!chg && pct < lastPct) {
+                          val k = if (screenOn) "onDrop" else "offDrop"
+                          e.putFloat("d_${d}_$k", p.getFloat("d_${d}_$k", 0f) + lastPct - pct)
+                      }
+                      if (chg && pct > lastPct) e.putFloat("d_${dayKey()}_chg", p.getFloat("d_${dayKey()}_chg", 0f) + pct - lastPct)
+                  }
+                  if (lastPct < 0f || pct != lastPct || chg != lastChg) {
+                      val old = p.getString("h", "") ?: ""
+                      val parts = if (old.isEmpty()) ArrayList<String>() else ArrayList(old.split(";"))
+                      parts.add("${System.currentTimeMillis()}:$pct:${if (chg) 1 else 0}")
+                      while (parts.size > 600) parts.removeAt(0)
+                      e.putString("h", parts.joinToString(";"))
+                  }
+                  e.apply()
+                  val cp0 = Cfg.p(this)
+                  if (chg) {
+                      if (pct > cp0.getFloat("peak", 0f)) cp0.edit().putFloat("peak", pct).apply()
+                  } else if (lastChg || lastPct < 0f) {
+                      if (cp0.getFloat("peak", 0f) >= Cfg.i(this, "rz_pct", 80)) resetCycle()
+                      cp0.edit().putFloat("peak", 0f).apply()
+                  }
+                  lastPct = pct
+                  lastChg = chg
+
+                  val on = Cfg.b(this, "on", true)
+                  val tgt = Cfg.target(this)
+                  val lo = Cfg.i(this, "lo_pct", 5)
+                  val cp = Cfg.p(this)
+                  if (on && chg && pct >= tgt && !cp.getBoolean("fHi", false)) {
+                      cp.edit().putBoolean("fHi", true).apply()
+                      startAlarm("hi", false)
+                  }
+                  if (!chg || pct < tgt) cp.edit().putBoolean("fHi", false).apply()
+                  if (on && Cfg.b(this, "lo_on", true) && !chg && pct <= lo && !cp.getBoolean("fLo", false)) {
+                      cp.edit().putBoolean("fLo", true).apply()
+                      startAlarm("lo", false)
+                  }
+                  if (chg || pct > lo) cp.edit().putBoolean("fLo", false).apply()
+                  if (ringing && !ringTest && ((ringKind == "hi" && !chg) || (ringKind == "lo" && chg))) stopAlarm()
+
+                  refreshNotif()
+              }
+
+              private fun resetCycle() {
+                  val e = p.edit()
+                  for (k in p.all.keys) if (k.startsWith("d_cur_")) e.remove(k)
+                  val now = System.currentTimeMillis()
+                  e.putLong("sessStart", now)
+                  e.putLong("cycStart", now)
+                  e.apply()
+              }
+
+              private fun startAlarm(kind: String, isTest: Boolean) {
+                  stopAlarm()
+                  val c = this
+                  ringing = true
+                  ringKind = kind
+                  ringTest = isTest
+                  Cfg.p(c).edit().putBoolean("ringing", true).putString("ringKind", kind).apply()
+                  val sound = Cfg.b(c, Cfg.key(c, kind, "sound"), true)
+                  val once = Cfg.b(c, Cfg.key(c, kind, "once"), false)
+                  val stopVib = Cfg.b(c, Cfg.key(c, kind, "stopvib"), true)
+                  val vibOn = Cfg.b(c, Cfg.key(c, kind, "vib"), true)
+                  val cvol = Cfg.b(c, Cfg.key(c, kind, "cvol"), false)
+                  val vol = Cfg.i(c, Cfg.key(c, kind, "vol"), 100)
+                  val ring = Cfg.s(c, Cfg.key(c, kind, "ring"))
+                  if (sound) {
+                      if (cvol) {
+                          try {
+                              val am = getSystemService(AUDIO_SERVICE) as AudioManager
+                              oldVol = am.getStreamVolume(AudioManager.STREAM_ALARM)
+                              val mx = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
+                              am.setStreamVolume(AudioManager.STREAM_ALARM, Math.max(1, mx * vol / 100), 0)
+                          } catch (e: Exception) {}
+                      }
+                      val uri = if (ring == null) RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                          else if (ring.startsWith("app:")) Uri.parse("android.resource://" + packageName + "/raw/" + ring.substring(4))
+                          else Uri.parse(ring)
+                      var ok = false
+                      try { ok = playUri(uri, once, stopVib) } catch (e: Exception) {}
+                      if (!ok) {
+                          try { playUri(Uri.parse("android.resource://" + packageName + "/raw/alerte"), once, stopVib) } catch (e: Exception) {}
+                      }
+                  }
+                  if (vibOn) {
+                      try {
+                          val v = getSystemService(VIBRATOR_SERVICE) as Vibrator
+                          v.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 700, 500), 0))
+                          vib = v
+                      } catch (e: Exception) {}
+                  }
+                  val stopPi = PendingIntent.getService(c, 1, Intent(c, BatteryService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
+                  val openPi = PendingIntent.getActivity(c, 0, Intent(c, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  val full = Intent(c, AlarmActivity::class.java)
+                  full.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                  full.putExtra("kind", kind)
+                  val fullPi = PendingIntent.getActivity(c, 2, full, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  val msg = if (kind == "hi") "Batterie chargée à ${lastPct.toInt()} %" else "Batterie faible : ${lastPct.toInt()} %"
+                  nm.notify(4, Notification.Builder(c, "alarm")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentTitle("Batterie Pro")
+                      .setContentText(msg)
+                      .setCategory(Notification.CATEGORY_ALARM)
+                      .setOngoing(true)
+                      .setContentIntent(openPi)
+                      .setFullScreenIntent(fullPi, true)
+                      .addAction(android.R.drawable.ic_media_pause, "Arrêter l'alarme", stopPi)
+                      .build())
+                  try { startActivity(full) } catch (e: Exception) {}
+              }
+
+              private fun playUri(uri: Uri, once: Boolean, stopVib: Boolean): Boolean {
+                  val m = MediaPlayer()
+                  try {
+                      m.setAudioAttributes(AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_ALARM)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                          .build())
+                      m.setWakeMode(this, PowerManager.PARTIAL_WAKE_LOCK)
+                      m.setDataSource(this, uri)
+                      m.isLooping = !once
+                      m.setOnCompletionListener { if (stopVib) vib?.cancel() }
+                      m.prepare()
+                      m.start()
+                      mp = m
+                      return true
+                  } catch (e: Exception) {
+                      try { m.release() } catch (e2: Exception) {}
+                      return false
+                  }
+              }
+
+              private fun stopAlarm() {
+                  try { mp?.stop() } catch (e: Exception) {}
+                  try { mp?.release() } catch (e: Exception) {}
+                  mp = null
+                  try { vib?.cancel() } catch (e: Exception) {}
+                  vib = null
+                  if (oldVol >= 0) {
+                      try {
+                          (getSystemService(AUDIO_SERVICE) as AudioManager).setStreamVolume(AudioManager.STREAM_ALARM, oldVol, 0)
+                      } catch (e: Exception) {}
+                      oldVol = -1
+                  }
+                  ringing = false
+                  ringTest = false
+                  Cfg.p(this).edit().putBoolean("ringing", false).apply()
+                  nm.cancel(4)
+              }
+
+              private fun refreshNotif() {
+                  val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return
+                  val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
+                  val pct = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                  val temp = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f
+                  val ma = readMa(bm)
+                  if (temp >= 42f) hotOn = true else if (temp < 40f) hotOn = false
+                  val w = ArrayList<String>()
+                  if (Cfg.b(this, "n80", true) && lastChg && pct >= 80) w.add("80 % atteint : pensez à débrancher")
+                  if (Cfg.b(this, "nhot", true) && hotOn) w.add("Batterie chaude : $temp °C")
+                  val newWarn = w.joinToString(" · ")
+                  val status = "$pct % · " + (if (lastChg) "en charge" else "sur batterie") +
+                      (if (ma != null) " · " + (Math.round(ma / 50f) * 50) + " mA" else "") + " · $temp °C"
+                  if (status == txt && newWarn == warnTxt) return
+                  val first = newWarn.isNotEmpty() && warnTxt.isEmpty()
+                  txt = status
+                  warnTxt = newWarn
+                  nm.notify(1, notif(first))
+              }
+
+              private fun notif(alertNow: Boolean = false): Notification {
+                  val warn = warnTxt.isNotEmpty()
+                  return Notification.Builder(this, if (warn) "batw" else "bat")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_charging)
+                      .setContentTitle(if (warn) "Batterie Pro ⚠" else "Batterie Pro")
+                      .setContentText(if (warn) "$warnTxt · $txt" else txt)
+                      .setStyle(Notification.BigTextStyle().bigText(if (warn) "$warnTxt\n$txt" else txt))
+                      .setOngoing(true)
+                      .setOnlyAlertOnce(!alertNow)
+                      .setContentIntent(PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
+                      .build()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/syritis/batterie/Stats.kt <<'EOF'
+          package com.syritis.batterie
+
+          import android.app.*
+          import android.app.usage.*
+          import android.content.*
+          import android.graphics.drawable.GradientDrawable
+          import android.os.*
+          import android.provider.Settings
+          import android.widget.*
+          import org.json.*
+          import java.text.SimpleDateFormat
+          import java.util.*
+
+          object Sess {
+              private var fg = ""
+              private var fgT = 0L
+              fun pr(c: Context): SharedPreferences = c.getSharedPreferences("sess", 0)
+              fun cur(c: Context) = JSONObject(pr(c).getString("cur", "{}")!!)
+              fun hist(c: Context) = JSONArray(pr(c).getString("list", "[]"))
+              fun design(c: Context): Double = try {
+                  val k = Class.forName("com.android.internal.os.PowerProfile")
+                  k.getMethod("getBatteryCapacity").invoke(k.getConstructor(Context::class.java).newInstance(c)) as Double
+              } catch (e: Exception) { 0.0 }
+
+              private fun add(o: JSONObject, k: String, v: Double) { o.put(k, o.optDouble(k, 0.0) + v) }
+              private fun weight(l: Int) = if (l < 60) 0.25 else if (l < 80) 0.4 else if (l < 90) 0.8 else 1.6
+
+              private fun front(c: Context, now: Long): String {
+                  try {
+                      val u = c.getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+                      val ev = u.queryEvents(if (fgT == 0L) now - 3600000L else fgT - 2000L, now)
+                      val e = UsageEvents.Event()
+                      while (ev.hasNextEvent()) { ev.getNextEvent(e); if (e.eventType == 1) fg = e.packageName }
+                      fgT = now
+                  } catch (x: Exception) {}
+                  return fg
+              }
+
+              fun tick(c: Context, screen: Boolean) {
+                  val i = c.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return
+                  val bm = c.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+                  val now = System.currentTimeMillis()
+                  val pct = i.getIntExtra("level", 0) * 100 / i.getIntExtra("scale", 100)
+                  val st = i.getIntExtra("status", 1)
+                  val chg = st == 2 || st == 5
+                  val temp = i.getIntExtra("temperature", 0) / 10.0
+                  val cc = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
+                  var s = cur(c)
+                  val e = pr(c).edit()
+                  val gap = now - s.optLong("t", now)
+                  if (s.has("t") && gap in 1..21600000L) {
+                      val was = s.optBoolean("chg")
+                      val k = if (screen) "on" else "off"
+                      val d = if (was) pct - s.optInt("p1") else s.optInt("p1") - pct
+                      add(s, k + "Ms", gap.toDouble())
+                      if (d > 0) {
+                          add(s, k + "Pct", d.toDouble())
+                          if (was) for (l in s.optInt("p1") until pct) add(s, "wear", weight(l) / 100)
+                      }
+                      val old = s.optInt("cc")
+                      val mah = if (cc > 0 && old > 0) (if (was) cc - old else old - cc) / 1000.0
+                          else d * design(c) / 100
+                      if (mah > 0) add(s, k + "Mah", mah)
+                      if (!was && screen) {
+                          val app = front(c, now)
+                          val ma = BatteryService.readMa(bm)
+                          if (app.isNotEmpty()) {
+                              val a = s.optJSONObject("apps") ?: JSONObject()
+                              val o = a.optJSONObject(app) ?: JSONObject()
+                              add(o, "ms", gap.toDouble())
+                              if (ma != null) add(o, "mah", ma * gap / 3600000.0)
+                              a.put(app, o); s.put("apps", a)
+                          }
+                      }
+                  }
+                  if (!s.has("t") || s.optBoolean("chg") != chg || gap > 21600000L) {
+                      if (s.has("t") && s.optLong("t") - s.optLong("start") > 60000L) {
+                          val l = hist(c)
+                          val n = JSONArray().put(s)
+                          for (j in 0 until minOf(l.length(), 59)) n.put(l.get(j))
+                          e.putString("list", n.toString())
+                      }
+                      s = JSONObject().put("chg", chg).put("start", now).put("p0", pct)
+                  }
+                  s.put("t", now).put("p1", pct).put("cc", cc).put("temp", maxOf(temp, s.optDouble("temp", 0.0)))
+                  e.putString("cur", s.toString()).apply()
+              }
+          }
+
+          class StatsActivity : Activity() {
+              private val h = Handler(Looper.getMainLooper())
+              private lateinit var body: LinearLayout
+              private lateinit var scroll: ScrollView
+              private var tab = 0
+              private var picked: JSONObject? = null
+              private var night = false
+              private val loop = object : Runnable {
+                  override fun run() { draw(); h.postDelayed(this, 5000) }
+              }
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun f(x: Double, n: Int = 1) = String.format(Locale.FRANCE, "%.${n}f", x)
+              private fun dur(ms: Double): String { val m = (ms / 60000).toLong(); return if (m >= 60) "${m / 60} h ${m % 60} min" else "$m min" }
+              private fun date(t: Long) = SimpleDateFormat("dd/MM HH:mm", Locale.FRANCE).format(Date(t))
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  night = Cfg.dark(this)
+                  val root = LinearLayout(this)
+                  root.orientation = 1
+                  root.fitsSystemWindows = true
+                  root.setBackgroundColor(if (night) 0xFF0E141A.toInt() else 0xFFFDFCF5.toInt())
+                  scroll = ScrollView(this)
+                  body = LinearLayout(this)
+                  body.orientation = 1
+                  body.setPadding(dp(12), dp(12), dp(12), dp(12))
+                  scroll.addView(body)
+                  root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+                  val bar = LinearLayout(this)
+                  listOf("Charge", "Décharge", "Batterie", "Historique").forEachIndexed { n, t ->
+                      val x = Button(this)
+                      x.text = t; x.textSize = 11f; x.isAllCaps = false
+                      x.setOnClickListener { tab = n; picked = null; draw(); scroll.scrollTo(0, 0) }
+                      bar.addView(x, LinearLayout.LayoutParams(0, -2, 1f))
+                  }
+                  root.addView(bar)
+                  setContentView(root)
+              }
+              override fun onResume() { super.onResume(); h.post(loop) }
+              override fun onPause() { super.onPause(); h.removeCallbacks(loop) }
+
+              private fun card(t: String, click: (() -> Unit)? = null) {
+                  val v = TextView(this)
+                  v.text = t; v.textSize = 15f
+                  v.setTextColor(if (night) 0xFFE8EEF4.toInt() else 0xFF14202B.toInt())
+                  v.setPadding(dp(14), dp(12), dp(14), dp(12))
+                  v.background = GradientDrawable().apply {
+                      cornerRadius = dp(14).toFloat(); setStroke(dp(1), 0x55888888)
+                  }
+                  if (click != null) v.setOnClickListener { click() }
+                  body.addView(v, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+              }
+
+              private fun session(s: JSONObject) {
+                  val chg = s.optBoolean("chg")
+                  fun g(k: String) = s.optDouble(k, 0.0)
+                  val ms = g("onMs") + g("offMs")
+                  val pc = g("onPct") + g("offPct")
+                  val mah = g("onMah") + g("offMah")
+                  card("Session du ${date(s.optLong("start"))} au ${date(s.optLong("t"))}\n${s.optInt("p0")} % → ${s.optInt("p1")} %")
+                  fun part(n: String, p: Double, m: Double, t: Double) = card("$n\n${f(p, 0)} % · ${f(m, 0)} mAh en ${dur(t)}" +
+                      if (t > 120000) "\n${f(p * 3600000 / t)} %/h · ${f(m * 3600000 / t, 0)} mA en moyenne" else "")
+                  part(if (chg) "Batterie chargée (total)" else "Batterie utilisée (total)", pc, mah, ms)
+                  part("Écran allumé", g("onPct"), g("onMah"), g("onMs"))
+                  part("Écran éteint", g("offPct"), g("offMah"), g("offMs"))
+                  if (chg && g("wear") > 0) card("Usure estimée : ${f(g("wear"), 2)} cycle\nEfficacité : ${f(pc / g("wear"), 0)} %")
+                  if (pc >= 5 && mah > 0) {
+                      val cap = mah * 100 / pc
+                      val d = Sess.design(this)
+                      card((if (chg) "Capacité de charge estimée" else "Capacité de décharge estimée") + " : ${f(cap, 0)} mAh" +
+                          if (d > 0) "\nOrigine : ${f(d, 0)} mAh · santé ≈ ${f(cap * 100 / d, 0)} %" else "")
+                  } else card("Capacité : disponible après 5 % de variation")
+                  card("Température maximale : ${f(g("temp"))} °C")
+                  if (!chg) apps(s)
+              }
+
+              private fun apps(s: JSONObject) {
+                  card("📱 Applications qui consomment le plus (estimation, écran allumé)")
+                  val ops = getSystemService(APP_OPS_SERVICE) as AppOpsManager
+                  if (ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName) != 0) {
+                      card("⚠ Touchez ici, puis autorisez « Batterie Pro » (accès aux données d’utilisation)") {
+                          startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                      }
+                  }
+                  val a = s.optJSONObject("apps") ?: return
+                  val list = a.keys().asSequence().map { it to a.getJSONObject(it) }
+                      .sortedByDescending { it.second.optDouble("mah", 0.0) }.toList()
+                  val total = list.sumOf { it.second.optDouble("mah", 0.0) }
+                  for ((pkg, o) in list.take(15)) {
+                      val name = try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString() } catch (e: Exception) { pkg }
+                      val m = o.optDouble("mah", 0.0)
+                      card("$name\n${f(m, 0)} mAh · ${if (total > 0) f(m * 100 / total, 0) else "0"} % · ${dur(o.optDouble("ms", 0.0))}")
+                  }
+              }
+
+              private fun draw() {
+                  val y = scroll.scrollY
+                  body.removeAllViews()
+                  val c = Sess.cur(this)
+                  val l = Sess.hist(this)
+                  val all = listOf(c) + (0 until l.length()).map { l.getJSONObject(it) }
+                  val p = picked
+                  if (p != null) session(p)
+                  else if (tab < 2) {
+                      val s = all.firstOrNull { it.has("t") && it.optBoolean("chg") == (tab == 0) }
+                      if (s != null) session(s) else card("Aucune session pour l’instant.")
+                  } else if (tab == 2) {
+                      val d = Sess.design(this)
+                      var mah = 0.0; var pc = 0.0; var wear = 0.0; var n = 0
+                      for (s in all) {
+                          wear += s.optDouble("wear", 0.0)
+                          val q = s.optDouble("onPct", 0.0) + s.optDouble("offPct", 0.0)
+                          if (s.optBoolean("chg") && q >= 20) { mah += s.optDouble("onMah", 0.0) + s.optDouble("offMah", 0.0); pc += q; n++ }
+                      }
+                      card("Capacité d’origine : " + if (d > 0) "${f(d, 0)} mAh" else "non communiquée")
+                      card(if (pc > 0) "Capacité réelle estimée : ${f(mah * 100 / pc, 0)} mAh\nMoyenne de $n charge(s)" +
+                          (if (d > 0) " · santé ≈ ${f(mah * 10000 / pc / d, 0)} %" else "")
+                          else "Capacité réelle : disponible après une charge d’au moins 20 %")
+                      card("Usure cumulée sur l’historique : ${f(wear, 2)} cycle(s)")
+                  } else for (s in all.filter { it.has("t") }) {
+                      val chg = s.optBoolean("chg")
+                      val on = s.optDouble("onMs", 0.0)
+                      val mah = s.optDouble("onMah", 0.0) + s.optDouble("offMah", 0.0)
+                      card((if (chg) "🟢 Chargé durant " else "🟠 Utilisation durant ") + dur(on + s.optDouble("offMs", 0.0)) +
+                          " · ${date(s.optLong("start"))}\n${s.optInt("p0")} % à ${s.optInt("p1")} %  (${if (chg) "+" else "-"}${f(mah, 0)} mAh)\nÉcran allumé : ${dur(on)}") {
+                          picked = s; draw(); scroll.scrollTo(0, 0)
+                      }
+                  }
+                  scroll.post { scroll.scrollTo(0, y) }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/syritis/batterie/Cfg.kt <<'EOF'
+          package com.syritis.batterie
+
+          import android.content.Context
+          import android.content.SharedPreferences
+          import android.content.res.Configuration
+
+          object Cfg {
+              fun p(c: Context): SharedPreferences = c.getSharedPreferences("batset", Context.MODE_PRIVATE)
+              fun b(c: Context, k: String, d: Boolean): Boolean = p(c).getBoolean(k, d)
+              fun i(c: Context, k: String, d: Int): Int = p(c).getInt(k, d)
+              fun s(c: Context, k: String): String? = p(c).getString(k, null)
+
+              fun dark(c: Context): Boolean = when (i(c, "theme", 0)) {
+                  1 -> false
+                  2 -> true
+                  else -> (c.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+              }
+
+              fun target(c: Context): Int = if (b(c, "tgt_on", false)) i(c, "tgt", 100) else 100
+
+              fun key(c: Context, kind: String, n: String): String =
+                  if (kind == "lo" && b(c, "lo_diff", false)) "lo_$n" else "hi_$n"
+          }
+          EOF
+          cat > app/src/main/java/com/syritis/batterie/MainActivity.kt <<'EOF'
+          package com.syritis.batterie
+
+          import android.app.Activity
+          import android.content.*
+          import android.content.res.Configuration
+          import android.graphics.*
+          import android.graphics.drawable.GradientDrawable
+          import android.os.*
+          import android.provider.Settings
+          import android.view.*
+          import android.widget.*
+          import java.util.Locale
+
+          class Chart(c: Context, private val grid: Int) : View(c) {
+              var data: List<Triple<Long, Float, Int>> = emptyList()
+              private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+              override fun onDraw(cv: Canvas) {
+                  val w = width.toFloat()
+                  val hh = height.toFloat()
+                  p.color = grid
+                  p.strokeWidth = 2f
+                  for (v in intArrayOf(0, 50, 100)) {
+                      val y = hh - 6f - v / 100f * (hh - 12f)
+                      cv.drawLine(0f, y, w, y, p)
+                  }
+                  val now = System.currentTimeMillis()
+                  val t0 = now - 6 * 3600000L
+                  val a = data.filter { it.first >= t0 }
+                  if (a.size < 2) return
+                  p.strokeWidth = 5f
+                  var px = 0f
+                  var py = 0f
+                  a.forEachIndexed { i, s ->
+                      val x = (s.first - t0).toFloat() / (now - t0) * w
+                      val y = hh - 6f - s.second / 100f * (hh - 12f)
+                      if (i > 0) {
+                          p.color = if (s.third == 1) 0xFF16A34A.toInt() else 0xFF3B82F6.toInt()
+                          cv.drawLine(px, py, x, y, p)
+                      }
+                      px = x
+                      py = y
+                  }
+              }
+          }
+
+          class MainActivity : Activity() {
+              private val h = Handler(Looper.getMainLooper())
+              private val tv = HashMap<String, TextView>()
+              private lateinit var p: SharedPreferences
+              private lateinit var chart: Chart
+              private lateinit var big: TextView
+              private lateinit var sub: TextView
+              private var cardC = 0
+              private var txtC = 0
+              private var mutC = 0
+              private var nightNow = false
+              private lateinit var alarmTv: TextView
+              private lateinit var toggleBtn: Button
+              private lateinit var stopBtn: Button
+              private lateinit var permTv: TextView
+
+              private fun sendSvc(a: String) {
+                  try { startService(Intent(this, BatteryService::class.java).setAction(a)) } catch (e: Exception) {}
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun f1(x: Float) = String.format(Locale.FRANCE, "%.1f", x)
+              private fun dur(ms: Long): String {
+                  if (ms < 0) return "—"
+                  val m = ms / 60000
+                  return if (m >= 60) String.format(Locale.FRANCE, "%d h %02d min", m / 60, m % 60) else "$m min"
+              }
+
+              private fun card(kv: Pair<String, String>): LinearLayout {
+                  val c = LinearLayout(this)
+                  c.orientation = LinearLayout.VERTICAL
+                  c.setPadding(dp(12), dp(10), dp(12), dp(10))
+                  c.background = GradientDrawable().apply { setColor(cardC); cornerRadius = dp(14).toFloat() }
+                  c.addView(TextView(this).apply { text = kv.second; textSize = 12f; setTextColor(mutC) })
+                  val v = TextView(this)
+                  v.textSize = 16f
+                  v.typeface = Typeface.DEFAULT_BOLD
+                  v.setTextColor(txtC)
+                  v.text = "—"
+                  c.addView(v)
+                  tv[kv.first] = v
+                  return c
+              }
+
+              private fun pair(a: View, b: View): LinearLayout {
+                  val r = LinearLayout(this)
+                  r.addView(a, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(0, 0, dp(5), dp(10)) })
+                  r.addView(b, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(dp(5), 0, 0, dp(10)) })
+                  return r
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  p = getSharedPreferences("bat", MODE_PRIVATE)
+                  if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 1)
+                  try { startForegroundService(Intent(this, BatteryService::class.java)) } catch (e: Exception) {}
+                  val night = Cfg.dark(this)
+                  nightNow = night
+                  val bg = if (night) 0xFF0E141A.toInt() else 0xFFF4F6F8.toInt()
+                  cardC = if (night) 0xFF17202A.toInt() else 0xFFFFFFFF.toInt()
+                  txtC = if (night) 0xFFE8EEF4.toInt() else 0xFF14202B.toInt()
+                  mutC = if (night) 0xFF8FA0B0.toInt() else 0xFF6B7A88.toInt()
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(dp(14), dp(14), dp(14), dp(14))
+                  val sv = ScrollView(this)
+                  sv.setBackgroundColor(bg)
+                  sv.fitsSystemWindows = true
+                  sv.addView(root)
+                  setContentView(sv)
+                  val hr = LinearLayout(this)
+                  hr.gravity = Gravity.CENTER_VERTICAL
+                  val ttl = TextView(this)
+                  ttl.text = "🔋 Batterie Pro"
+                  ttl.textSize = 20f
+                  ttl.setTextColor(txtC)
+                  ttl.typeface = Typeface.DEFAULT_BOLD
+                  hr.addView(ttl, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  val sb = Button(this)
+                  sb.text = "⚙ Réglages"
+                  sb.setOnClickListener { startActivity(Intent(this, SettingsActivity::class.java)) }
+                  hr.addView(sb)
+                  root.addView(hr)
+                  root.addView(Button(this).apply {
+                      text = "📊 Charge · Décharge · Applications · Historique"
+                      setOnClickListener { startActivity(Intent(this@MainActivity, StatsActivity::class.java)) }
+                  })
+                  big = TextView(this).apply { textSize = 48f; gravity = Gravity.CENTER; setTextColor(txtC); typeface = Typeface.DEFAULT_BOLD }
+                  sub = TextView(this).apply { textSize = 14f; gravity = Gravity.CENTER; setTextColor(mutC); setPadding(0, 0, 0, dp(14)) }
+                  root.addView(big)
+                  root.addView(sub)
+                  val ac = LinearLayout(this)
+                  ac.orientation = LinearLayout.VERTICAL
+                  ac.setPadding(dp(12), dp(10), dp(12), dp(10))
+                  ac.background = GradientDrawable().apply { setColor(cardC); cornerRadius = dp(14).toFloat() }
+                  alarmTv = TextView(this)
+                  alarmTv.textSize = 15f
+                  alarmTv.setTextColor(txtC)
+                  ac.addView(alarmTv)
+                  permTv = TextView(this)
+                  permTv.textSize = 12f
+                  permTv.setTextColor(0xFFD97706.toInt())
+                  permTv.text = "⚠ Pour que l'écran d'alarme s'ouvre tout seul : Réglages > Autorisations de l'alarme."
+                  ac.addView(permTv)
+                  toggleBtn = Button(this)
+                  toggleBtn.setOnClickListener {
+                      val c = Cfg.p(this)
+                      c.edit().putBoolean("on", !c.getBoolean("on", true)).apply()
+                  }
+                  ac.addView(toggleBtn)
+                  stopBtn = Button(this)
+                  stopBtn.text = "⏹ ARRÊTER L'ALARME"
+                  stopBtn.setTextColor(0xFFFFFFFF.toInt())
+                  stopBtn.setBackgroundColor(0xFFDC2626.toInt())
+                  stopBtn.visibility = View.GONE
+                  stopBtn.setOnClickListener { sendSvc("STOP") }
+                  ac.addView(stopBtn)
+                  val tr = LinearLayout(this)
+                  val t1 = Button(this)
+                  t1.text = "Tester : charge"
+                  t1.setOnClickListener { sendSvc("TEST_HI") }
+                  val t2 = Button(this)
+                  t2.text = "Tester : faible"
+                  t2.setOnClickListener { sendSvc("TEST_LO") }
+                  tr.addView(t1, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  tr.addView(t2, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  ac.addView(tr)
+                  val acp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                  acp.bottomMargin = dp(10)
+                  root.addView(ac, acp)
+                  val cards = listOf(
+                      "speed" to "Vitesse de charge", "power" to "Puissance",
+                      "cur" to "Courant", "volt" to "Tension",
+                      "temp" to "Température", "health" to "Santé",
+                      "plug" to "Branchement", "tech" to "Technologie",
+                      "cap" to "Capacité restante", "remain" to "Temps estimé",
+                      "scrOn" to "Écran allumé depuis la charge", "sess" to "Session d'écran en cours",
+                      "scrOff" to "Écran éteint depuis la charge", "wakes" to "Allumages d'écran",
+                      "dropOn" to "Décharge écran allumé", "dropOff" to "Décharge écran éteint",
+                      "chgT" to "Chargé aujourd'hui", "auto" to "Autonomie estimée"
+                  )
+                  for (j in cards.indices step 2) root.addView(pair(card(cards[j]), card(cards[j + 1])))
+                  root.addView(TextView(this).apply { text = "Niveau (6 dernières heures)"; textSize = 12f; setTextColor(mutC) })
+                  chart = Chart(this, if (night) 0xFF243140.toInt() else 0xFFE3E8EE.toInt())
+                  root.addView(chart, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(160)))
+                  root.addView(Button(this).apply {
+                      text = "Désactiver l'optimisation de batterie"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Réinitialiser les données"
+                      setOnClickListener { p.edit().clear().putLong("cycStart", System.currentTimeMillis()).apply() }
+                  })
+              }
+
+              private val loop = object : Runnable {
+                  override fun run() {
+                      refresh()
+                      h.postDelayed(this, 1000)
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  if (Cfg.dark(this) != nightNow) { recreate(); return }
+                  h.post(loop)
+              }
+              override fun onPause() { super.onPause(); h.removeCallbacks(loop) }
+
+              private fun s(k: String, v: String) { tv[k]?.text = v }
+
+              private fun rate(a: List<Triple<Long, Float, Int>>, c: Int, winMin: Int): Float? {
+                  if (a.isEmpty() || a.last().third != c) return null
+                  val e = a.last()
+                  var i = a.size - 1
+                  while (i > 0 && a[i - 1].third == c && e.first - a[i - 1].first <= winMin * 60000L) i--
+                  val dt = (e.first - a[i].first) / 60000f
+                  if (dt < 2f) return null
+                  val r = (e.second - a[i].second) / dt
+                  if (r == 0f && dt < 10f) return null
+                  return r
+              }
+
+              private fun refresh() {
+                  val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return
+                  val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
+                  val now = System.currentTimeMillis()
+                  val pct = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100f / i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+                  val st = i.getIntExtra(BatteryManager.EXTRA_STATUS, 1)
+                  val chg = st == BatteryManager.BATTERY_STATUS_CHARGING || st == BatteryManager.BATTERY_STATUS_FULL
+                  val plug = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0)
+                  val temp = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f
+                  val volt = i.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) / 1000f
+                  val hl = i.getIntExtra(BatteryManager.EXTRA_HEALTH, 1)
+                  val ma = BatteryService.readMa(bm)
+                  val cc = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
+                  val capEst = if (cc > 0 && pct >= 5f) cc / 1000f / (pct / 100f) else 0f
+
+                  big.text = "${pct.toInt()} %"
+                  sub.text = if (st == BatteryManager.BATTERY_STATUS_FULL) "Pleine" else if (chg) "⚡ En charge" else "Sur batterie"
+                  val cp = Cfg.p(this)
+                  val aOn = cp.getBoolean("on", true)
+                  alarmTv.text = if (!aOn) "🔕 Alarmes désactivées"
+                      else "🔔 L'alarme sonnera à " + Cfg.target(this) + " % en charge" +
+                          (if (cp.getBoolean("lo_on", true)) ", ou à " + cp.getInt("lo_pct", 5) + " % sur batterie." else ".")
+                  permTv.visibility = if (Settings.canDrawOverlays(this)) View.GONE else View.VISIBLE
+                  toggleBtn.text = if (aOn) "Désactiver l'alarme" else "Activer l'alarme"
+                  stopBtn.visibility = if (cp.getBoolean("ringing", false)) View.VISIBLE else View.GONE
+                  s("cur", if (ma != null) "${ma.toInt()} mA" else "—")
+                  s("volt", if (volt > 0f) String.format(Locale.FRANCE, "%.2f V", volt) else "—")
+                  s("power", if (ma != null && volt > 0f) String.format(Locale.FRANCE, "%.1f W", ma * volt / 1000f) else "—")
+                  s("temp", "${f1(temp)} °C")
+                  s("health", when (hl) { 2 -> "Bonne"; 3 -> "Surchauffe"; 4 -> "Défaillante"; 5 -> "Surtension"; 7 -> "Froide"; else -> "Inconnue" })
+                  s("plug", if ((plug and 1) != 0) "Secteur" else if ((plug and 2) != 0) "USB" else if ((plug and 4) != 0) "Sans fil" else "Aucun")
+                  s("tech", i.getStringExtra(BatteryManager.EXTRA_TECHNOLOGY) ?: "—")
+                  s("cap", if (cc > 0) "${(cc / 1000f).toInt()} mAh" + (if (capEst > 0f) "\nsur ≈ ${capEst.toInt()} mAh" else "") else "—")
+
+                  val hs = p.getString("h", "") ?: ""
+                  val hist = if (hs.isEmpty()) emptyList() else hs.split(";").mapNotNull {
+                      val q = it.split(":")
+                      if (q.size == 3) Triple(q[0].toLong(), q[1].toFloat(), q[2].toInt()) else null
+                  }
+                  chart.data = hist
+                  chart.invalidate()
+                  val c = if (chg) 1 else 0
+                  var rt = rate(hist + Triple(now, pct, c), c, if (chg) 20 else 60)
+                  if (rt == null && ma != null && capEst > 0f) {
+                      val v = ma / capEst * 100f / 60f
+                      rt = if (chg) v else -v
+                  }
+                  s("speed", if (!chg) "Pas en charge" else if (rt != null) "${f1(rt)} %/min\n${f1(rt * 60f)} %/h" else "Mesure…")
+                  s("remain", if (rt == null || rt == 0f) "Mesure…"
+                      else if (chg && rt > 0f) dur(((100f - pct) / rt * 60000f).toLong()) + "\navant pleine charge"
+                      else if (!chg && rt < 0f) dur((pct / -rt * 60000f).toLong()) + "\nrestants"
+                      else "—")
+
+                  val d = "cur"
+                  val on = p.getLong("d_${d}_on", 0L)
+                  val off = p.getLong("d_${d}_off", 0L)
+                  val onDis = p.getLong("d_${d}_onDis", 0L)
+                  val offDis = p.getLong("d_${d}_offDis", 0L)
+                  val onDrop = p.getFloat("d_${d}_onDrop", 0f)
+                  val offDrop = p.getFloat("d_${d}_offDrop", 0f)
+                  val cs = p.getLong("cycStart", 0L)
+                  s("scrOn", dur(on) + (if (cs > 0L) "\nsur " + dur(now - cs) else ""))
+                  s("scrOff", dur(off))
+                  s("sess", dur(now - p.getLong("sessStart", now)))
+                  s("wakes", "${p.getInt("d_${d}_wk", 0)}")
+                  s("chgT", "+${p.getFloat("d_${BatteryService.dayKey()}_chg", 0f).toInt()} %")
+                  val onR = if (onDis >= 300000L && onDrop > 0f) onDrop / (onDis / 3600000f) else null
+                  val offR = if (offDis >= 600000L && offDrop > 0f) offDrop / (offDis / 3600000f) else null
+                  s("dropOn", if (onR != null) "${f1(onR)} %/h" else "Mesure…")
+                  s("dropOff", if (offR != null) "${f1(offR)} %/h" else "Mesure…")
+                  val au = ArrayList<String>()
+                  if (onR != null) au.add("Écran allumé : " + dur((100f / onR * 3600000f).toLong()))
+                  if (offR != null) au.add("Veille : " + dur((100f / offR * 3600000f).toLong()))
+                  s("auto", if (au.isEmpty()) "Mesure…" else au.joinToString("\n"))
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/syritis/batterie/SettingsActivity.kt <<'EOF'
+          package com.syritis.batterie
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.media.AudioAttributes
+          import android.media.MediaPlayer
+          import android.media.RingtoneManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.*
+
+          class SettingsActivity : Activity() {
+              private lateinit var p: SharedPreferences
+              private val ringTv = HashMap<String, TextView>()
+              private var pickKey = ""
+              private var preview: MediaPlayer? = null
+              private val toneNames = arrayOf("Alarme du système (par défaut)", "Bip classique", "Sirène", "Carillon", "Alerte rapide", "Radar", "Réveil", "Choisir un son du téléphone…")
+              private val toneIds = arrayOf("", "app:bip", "app:sirene", "app:carillon", "app:alerte", "app:radar", "app:reveil")
+
+              private fun stopPreview() {
+                  try { preview?.stop() } catch (e: Exception) {}
+                  try { preview?.release() } catch (e: Exception) {}
+                  preview = null
+              }
+
+              private fun playPreview(id: String) {
+                  stopPreview()
+                  try {
+                      val uri = if (id.isEmpty()) RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                          else Uri.parse("android.resource://" + packageName + "/raw/" + id.substring(4))
+                      val m = MediaPlayer()
+                      m.setAudioAttributes(AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_ALARM)
+                          .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                          .build())
+                      m.setDataSource(this, uri)
+                      m.prepare()
+                      m.start()
+                      preview = m
+                  } catch (e: Exception) {}
+              }
+
+              private fun openPicker(key: String) {
+                  pickKey = key
+                  val i = Intent(RingtoneManager.ACTION_RINGTONE_PICKER)
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM)
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Sonnerie")
+                  val cur = p.getString(key, null)
+                  if (cur != null && !cur.startsWith("app:")) i.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, Uri.parse(cur))
+                  startActivityForResult(i, 7)
+              }
+
+              override fun onDestroy() {
+                  stopPreview()
+                  super.onDestroy()
+              }
+              private var cardC = 0
+              private var txtC = 0
+              private var mutC = 0
+              private var lineC = 0
+              private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+              private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun sec(par: LinearLayout, t: String) {
+                  val tv = TextView(this)
+                  tv.text = t
+                  tv.textSize = 14f
+                  tv.setTextColor(0xFF16A34A.toInt())
+                  tv.typeface = Typeface.DEFAULT_BOLD
+                  tv.setPadding(dp(4), dp(18), 0, dp(6))
+                  par.addView(tv)
+              }
+
+              private fun box(): LinearLayout {
+                  val b = LinearLayout(this)
+                  b.orientation = LinearLayout.VERTICAL
+                  b.background = GradientDrawable().apply { setColor(cardC); cornerRadius = dp(14).toFloat() }
+                  return b
+              }
+
+              private fun div(par: LinearLayout) {
+                  val v = View(this)
+                  v.setBackgroundColor(lineC)
+                  par.addView(v, LinearLayout.LayoutParams(MATCH, 1))
+              }
+
+              private fun textCol(t: String, sub: String?): LinearLayout {
+                  val c = LinearLayout(this)
+                  c.orientation = LinearLayout.VERTICAL
+                  val a = TextView(this)
+                  a.text = t
+                  a.textSize = 16f
+                  a.setTextColor(txtC)
+                  c.addView(a)
+                  if (sub != null) {
+                      val s = TextView(this)
+                      s.text = sub
+                      s.textSize = 12f
+                      s.setTextColor(mutC)
+                      c.addView(s)
+                  }
+                  return c
+              }
+
+              private fun sw(par: LinearLayout, t: String, sub: String?, key: String, def: Boolean, onCh: ((Boolean) -> Unit)? = null) {
+                  val r = LinearLayout(this)
+                  r.orientation = LinearLayout.HORIZONTAL
+                  r.gravity = Gravity.CENTER_VERTICAL
+                  r.setPadding(dp(14), dp(12), dp(14), dp(12))
+                  r.addView(textCol(t, sub), LinearLayout.LayoutParams(0, WRAP, 1f))
+                  val s = Switch(this)
+                  s.isChecked = p.getBoolean(key, def)
+                  s.setOnCheckedChangeListener { _, v ->
+                      p.edit().putBoolean(key, v).apply()
+                      if (onCh != null) onCh(v)
+                  }
+                  r.addView(s)
+                  par.addView(r)
+                  div(par)
+              }
+
+              private fun seek(par: LinearLayout, t: String, key: String, def: Int, min: Int, max: Int) {
+                  val r = LinearLayout(this)
+                  r.orientation = LinearLayout.VERTICAL
+                  r.setPadding(dp(14), dp(12), dp(14), dp(12))
+                  val head = TextView(this)
+                  head.textSize = 16f
+                  head.setTextColor(txtC)
+                  val cur = p.getInt(key, def)
+                  head.text = t + " : " + cur + " %"
+                  val sb = SeekBar(this)
+                  sb.max = max - min
+                  sb.progress = cur - min
+                  sb.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(s: SeekBar?, v: Int, fromUser: Boolean) {
+                          val x = v + min
+                          head.text = t + " : " + x + " %"
+                          if (fromUser) p.edit().putInt(key, x).apply()
+                      }
+                      override fun onStartTrackingTouch(s: SeekBar?) {}
+                      override fun onStopTrackingTouch(s: SeekBar?) {}
+                  })
+                  r.addView(head)
+                  r.addView(sb)
+                  par.addView(r)
+                  div(par)
+              }
+
+              private fun setRingLabel(key: String) {
+                  val cur = p.getString(key, null)
+                  val name = if (cur == null) "Alarme du système (par défaut)" else if (cur.startsWith("app:")) toneNames[Math.max(0, toneIds.indexOf(cur))] else try {
+                      RingtoneManager.getRingtone(this, Uri.parse(cur))?.getTitle(this) ?: "Personnalisée"
+                  } catch (e: Exception) { "Personnalisée" }
+                  ringTv[key]?.text = name
+              }
+
+              private fun ringRow(par: LinearLayout, key: String) {
+                  val r = LinearLayout(this)
+                  r.orientation = LinearLayout.VERTICAL
+                  r.setPadding(dp(14), dp(12), dp(14), dp(12))
+                  val a = TextView(this)
+                  a.text = "Sonnerie"
+                  a.textSize = 16f
+                  a.setTextColor(txtC)
+                  val v = TextView(this)
+                  v.textSize = 13f
+                  v.setTextColor(mutC)
+                  r.addView(a)
+                  r.addView(v)
+                  ringTv[key] = v
+                  setRingLabel(key)
+                  r.setOnClickListener {
+                      val cur = p.getString(key, null)
+                      var sel = 0
+                      if (cur != null) {
+                          val ix = toneIds.indexOf(cur)
+                          sel = if (ix >= 0) ix else 7
+                      }
+                      val dlg = android.app.AlertDialog.Builder(this)
+                          .setTitle("Sonnerie")
+                          .setSingleChoiceItems(toneNames, sel) { _, which ->
+                              sel = which
+                              if (which < 7) playPreview(toneIds[which]) else stopPreview()
+                          }
+                          .setPositiveButton("OK") { _, _ ->
+                              if (sel == 7) openPicker(key)
+                              else {
+                                  if (sel == 0) p.edit().remove(key).apply() else p.edit().putString(key, toneIds[sel]).apply()
+                                  setRingLabel(key)
+                              }
+                          }
+                          .setNegativeButton("Annuler", null)
+                          .create()
+                      dlg.setOnDismissListener { stopPreview() }
+                      dlg.show()
+                  }
+                  par.addView(r)
+                  div(par)
+              }
+
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 7 && resultCode == RESULT_OK && pickKey.isNotEmpty()) {
+                      val uri = data?.getParcelableExtra<Uri>(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
+                      if (uri == null) p.edit().remove(pickKey).apply() else p.edit().putString(pickKey, uri.toString()).apply()
+                      setRingLabel(pickKey)
+                  }
+              }
+
+              private fun linkRow(par: LinearLayout, t: String, sub: String, mk: () -> Intent) {
+                  val r = textCol(t, sub)
+                  r.setPadding(dp(14), dp(12), dp(14), dp(12))
+                  r.setOnClickListener {
+                      try { startActivity(mk()) } catch (e: Exception) {
+                          try { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName))) } catch (e2: Exception) {}
+                      }
+                  }
+                  par.addView(r)
+                  div(par)
+              }
+
+              private fun profile(par: LinearLayout, k: String) {
+                  sw(par, "Son", null, k + "_sound", true)
+                  sw(par, "Jouer le son une seule fois", "Le son peut s'arrêter avant l'arrêt de l'alarme ou le débranchement", k + "_once", false)
+                  sw(par, "Arrêter la vibration à la fin du son", null, k + "_stopvib", true)
+                  ringRow(par, k + "_ring")
+                  sw(par, "Utiliser un volume personnalisé", "Au lieu du volume d'alarme du système", k + "_cvol", false)
+                  seek(par, "Volume", k + "_vol", 100, 0, 100)
+                  sw(par, "Vibration", null, k + "_vib", true)
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  p = Cfg.p(this)
+                  val night = Cfg.dark(this)
+                  val bg = if (night) 0xFF0E141A.toInt() else 0xFFF4F6F8.toInt()
+                  cardC = if (night) 0xFF17202A.toInt() else 0xFFFFFFFF.toInt()
+                  txtC = if (night) 0xFFE8EEF4.toInt() else 0xFF14202B.toInt()
+                  mutC = if (night) 0xFF8FA0B0.toInt() else 0xFF6B7A88.toInt()
+                  lineC = if (night) 0xFF243140.toInt() else 0xFFE3E8EE.toInt()
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(dp(14), dp(14), dp(14), dp(24))
+                  val sv = ScrollView(this)
+                  sv.setBackgroundColor(bg)
+                  sv.fitsSystemWindows = true
+                  sv.addView(root)
+                  setContentView(sv)
+
+                  val head = TextView(this)
+                  head.text = "⚙ Réglages"
+                  head.textSize = 20f
+                  head.setTextColor(txtC)
+                  head.typeface = Typeface.DEFAULT_BOLD
+                  root.addView(head)
+
+                  sec(root, "ALARME")
+                  val a = box()
+                  root.addView(a)
+                  sw(a, "Alarme activée", "Active l'alarme de charge et l'alarme de batterie faible", "on", true)
+                  sw(a, "Pourcentage cible personnalisé", "Activer l'alarme quand la batterie atteint le pourcentage défini (sinon 100 %)", "tgt_on", false)
+                  seek(a, "Pourcentage cible", "tgt", 100, 50, 100)
+
+                  sec(root, "ALARME DE CHARGE (BATTERIE PLEINE)")
+                  val hb = box()
+                  root.addView(hb)
+                  profile(hb, "hi")
+
+                  sec(root, "ALARME DE BATTERIE FAIBLE")
+                  val lb = box()
+                  root.addView(lb)
+                  val lp = LinearLayout(this)
+                  lp.orientation = LinearLayout.VERTICAL
+                  sw(lb, "Activer l'alarme de batterie faible", null, "lo_on", true)
+                  seek(lb, "Seuil de batterie faible", "lo_pct", 5, 1, 50)
+                  sw(lb, "Utiliser des réglages différents", "Sinon, mêmes réglages que l'alarme de charge", "lo_diff", false) {
+                      lp.visibility = if (it) View.VISIBLE else View.GONE
+                  }
+                  lb.addView(lp)
+                  profile(lp, "lo")
+                  lp.visibility = if (p.getBoolean("lo_diff", false)) View.VISIBLE else View.GONE
+
+                  sec(root, "COMPTEURS D'ÉCRAN")
+                  val cb = box()
+                  root.addView(cb)
+                  val ct = textCol("Remise à zéro après une charge", "Au débranchement, si la batterie a atteint ce pourcentage (100 % compris), les compteurs d'écran repartent à 0. Sinon ils continuent de compter, même au-delà de 24 h.")
+                  ct.setPadding(dp(14), dp(12), dp(14), dp(4))
+                  cb.addView(ct)
+                  seek(cb, "Pourcentage minimum", "rz_pct", 80, 50, 100)
+
+                  sec(root, "AUTORISATIONS DE L'ALARME")
+                  val pb = box()
+                  root.addView(pb)
+                  linkRow(pb, "Afficher par-dessus les autres applications", "Permet à l'écran d'alarme de s'ouvrir tout seul") {
+                      Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + packageName))
+                  }
+                  linkRow(pb, "Notifications en plein écran", "Écran d'alarme sur l'écran verrouillé (Android 14 et plus)") {
+                      Intent("android.settings.MANAGE_APP_USE_FULL_SCREEN_INTENT", Uri.parse("package:" + packageName))
+                  }
+                  linkRow(pb, "Autres autorisations de l'application", "Xiaomi : activez « Écran de verrouillage » et « Fenêtre pop-up en arrière-plan »") {
+                      Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName))
+                  }
+
+                  sec(root, "NOTIFICATION UNIQUE")
+                  val nb = box()
+                  root.addView(nb)
+                  sw(nb, "Avertissement à 80 %", "Message dans la notification unique de Batterie Pro", "n80", true)
+                  sw(nb, "Avertissement de surchauffe", "Message dans la notification unique si la batterie dépasse 42 °C", "nhot", true)
+
+                  sec(root, "APPARENCE")
+                  val ab = box()
+                  root.addView(ab)
+                  val names = arrayOf("Système", "Clair", "Sombre")
+                  val tr = LinearLayout(this)
+                  tr.orientation = LinearLayout.VERTICAL
+                  tr.setPadding(dp(14), dp(12), dp(14), dp(12))
+                  val t1 = TextView(this)
+                  t1.text = "Thème"
+                  t1.textSize = 16f
+                  t1.setTextColor(txtC)
+                  val t2 = TextView(this)
+                  t2.text = names[p.getInt("theme", 0) % 3]
+                  t2.textSize = 13f
+                  t2.setTextColor(mutC)
+                  tr.addView(t1)
+                  tr.addView(t2)
+                  tr.setOnClickListener {
+                      p.edit().putInt("theme", (p.getInt("theme", 0) + 1) % 3).apply()
+                      recreate()
+                  }
+                  ab.addView(tr)
+
+                  val done = Button(this)
+                  done.text = "Terminé"
+                  done.setOnClickListener { finish() }
+                  val lpd = LinearLayout.LayoutParams(MATCH, WRAP)
+                  lpd.topMargin = dp(18)
+                  root.addView(done, lpd)
+              }
+          }
+          EOF
+          cat > app/src/main/res/drawable/ic_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#0E1A24"/>
+          </shape>
+          EOF
+          cat > app/src/main/res/drawable/ic_fg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#16A34A" android:pathData="M46,24h16v6h-16z"/>
+              <path android:fillColor="#16A34A" android:pathData="M36,30h36a6,6 0 0 1 6,6v42a6,6 0 0 1 -6,6h-36a6,6 0 0 1 -6,-6v-42a6,6 0 0 1 6,-6z"/>
+              <path android:fillColor="#0E1A24" android:pathData="M58,38L44,60h8l-3,16l15,-24h-9z"/>
+          </vector>
+          EOF
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_bg"/>
+              <foreground android:drawable="@drawable/ic_fg"/>
+          </adaptive-icon>
+          EOF
+          base64 -d > app/keystore.p12 <<'EOF'
+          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
+          Bjah7vTad60QwAICJxA=
+          EOF
+      - name: Generer les sonneries
+        run: |
+          python3 - <<'EOF'
+          import wave, struct, math, os
+          R = 22050
+          os.makedirs('app/src/main/res/raw', exist_ok=True)
+
+          def save(name, s):
+              n = len(s)
+              f = int(0.01 * R)
+              out = []
+              for i, v in enumerate(s):
+                  g = 1.0
+                  if i < f:
+                      g = i / f
+                  if n - i < f:
+                      g = min(g, (n - i) / f)
+                  out.append(max(-1.0, min(1.0, v * g)))
+              w = wave.open('app/src/main/res/raw/' + name + '.wav', 'wb')
+              w.setnchannels(1)
+              w.setsampwidth(2)
+              w.setframerate(R)
+              w.writeframes(b''.join(struct.pack('<h', int(v * 30000)) for v in out))
+              w.close()
+
+          def tone(freq, dur, amp=0.8):
+              return [amp * math.sin(2 * math.pi * freq * i / R) for i in range(int(dur * R))]
+
+          def sil(dur):
+              return [0.0] * int(dur * R)
+
+          s = []
+          for _ in range(3):
+              s += tone(1000, 0.2) + sil(0.12)
+          s += sil(0.7)
+          save('bip', s)
+
+          s = []
+          ph = 0.0
+          for i in range(int(2.4 * R)):
+              t = i / R
+              f = 900 + 300 * math.sin(2 * math.pi * t / 1.2 - math.pi / 2)
+              ph += 2 * math.pi * f / R
+              s.append(0.8 * math.sin(ph))
+          save('sirene', s)
+
+          s = []
+          for fr in (523.25, 659.25, 783.99, 1046.5):
+              n = int(0.7 * R)
+              s += [(0.5 * math.sin(2 * math.pi * fr * i / R) + 0.25 * math.sin(4 * math.pi * fr * i / R) + 0.1 * math.sin(6 * math.pi * fr * i / R)) * math.exp(-4 * i / R) for i in range(n)]
+          s += sil(0.4)
+          save('carillon', s)
+
+          s = []
+          for k in range(14):
+              s += tone(880 if k % 2 == 0 else 660, 0.15)
+          s += sil(0.3)
+          save('alerte', s)
+
+          s = [0.9 * math.sin(2 * math.pi * 1200 * i / R) * math.exp(-5 * i / R) for i in range(int(0.9 * R))]
+          s += sil(0.9)
+          save('radar', s)
+
+          s = []
+          for _ in range(2):
+              for _ in range(4):
+                  s += tone(2000, 0.08) + sil(0.08)
+              s += sil(0.5)
+          save('reveil', s)
+          EOF
+      - name: Compiler l'APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Batterie-Pro-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
